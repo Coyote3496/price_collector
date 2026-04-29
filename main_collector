@@ -1,0 +1,549 @@
+"""
+price_collector.py
+==================
+Daemon that records real Kalshi KXBTCD opening prices and settlement results
+into a local SQLite database, building a genuine historical dataset over time.
+
+HOW IT WORKS
+────────────
+KXBTCD hourly contracts open at HH:00 UTC and close at (HH+1):00 UTC.
+Every hour, shortly after the hour boundary, this script:
+
+  1. OPENING SNAPSHOT  — fetches YES bid/ask for the newly-opened contracts
+     (the ones whose open_time is within the last 10 minutes).  These are
+     the real Kalshi prices at contract open — exactly what the backtest needs.
+
+  2. SETTLEMENT UPDATE — looks for contracts whose close_time just passed
+     and fills in btc_settlement, result, total_trades from Kalshi.
+
+All data is stored in SQLite (data/hourly_prices.db).  Rows flow through
+two states:
+    open  → snapshot collected, awaiting settlement
+    settled → full row, ready for backtest export
+
+USAGE
+─────
+  # Run the daemon (collects forever, Ctrl-C to stop)
+  python price_collector.py
+
+  # Collect once right now (useful for cron or testing)
+  python price_collector.py --once
+
+  # Export settled rows as a backtest CSV
+  python price_collector.py --export --out data/kalshi_kxbtcd_hourly_backtest.csv
+
+  # Show DB status
+  python price_collector.py --status
+
+DATABASE SCHEMA
+───────────────
+  hourly_prices
+    ticker            TEXT  PRIMARY KEY
+    open_time         TEXT  — UTC ISO string, when contract opened
+    close_time        TEXT  — UTC ISO string, when contract settles
+    floor_strike      REAL
+    snapshot_time     TEXT  — actual UTC time we recorded opening prices
+    open_yes_bid      REAL  — YES bid at snapshot_time
+    open_yes_ask      REAL  — YES ask at snapshot_time
+    open_yes_mid      REAL  — (bid+ask)/2 — the price used in backtests
+    state             TEXT  — 'open' | 'settled'
+    btc_settlement    REAL  — BTC price at settlement (filled after close)
+    result            TEXT  — 'yes' or 'no' (filled after close)
+    total_trades      INTEGER — final volume (filled after close)
+    settled_at        TEXT  — UTC time we recorded the settlement
+
+NOTES
+─────
+  • Opening bid/ask are REAL Kalshi quotes, not synthetic.
+  • open_yes_mid = (bid+ask)/2 is a fair entry price with no look-ahead bias.
+  • Contracts with no bid/ask (bid=0 and ask=1) are skipped — no real market.
+  • The script is safe to restart; UNIQUE(ticker) prevents duplicate snapshots.
+  • Run with systemd / screen / nohup for production:
+      nohup python price_collector.py >> logs/collector.log 2>&1 &
+"""
+
+import os
+import sys
+import time
+import sqlite3
+import argparse
+import logging
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+from typing import Optional
+
+import pandas as pd
+from dotenv import load_dotenv
+
+# ── Logging ───────────────────────────────────────────────────────────────────
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s  %(levelname)-8s %(message)s",
+    datefmt="%H:%M:%S",
+)
+log = logging.getLogger(__name__)
+
+load_dotenv()
+
+DB_PATH      = Path("data/hourly_prices.db")
+SERIES       = "KXBTCD"
+# Collect opening snapshot within this many minutes of open_time
+OPEN_WINDOW_MIN  = 60
+# Mark a contract ready for settlement update after close_time + this buffer
+SETTLE_BUFFER_MIN = 5
+
+
+# ── KalshiHTTP ────────────────────────────────────────────────────────────────
+class KalshiHTTP:
+    _PFX = "/trade-api/v2"
+
+    def __init__(self):
+        env = os.getenv("KALSHI_ENV", "prod").lower()
+        os.environ["KALSHI_ENV"] = env
+        try:
+            from kalshi_client import KalshiClient
+        except ImportError:
+            raise ImportError("kalshi_client.py not found.")
+        self._c = KalshiClient()
+        log.info("KalshiClient ready (env=%s)", env)
+
+    def paginate(self, path, key, params=None) -> list:
+        return self._c._paginate(self._PFX + path, key, params=params)
+
+    def get_active_markets(self) -> list[dict]:
+        """All currently active (non-finalized) KXBTCD markets."""
+        return self.paginate("/markets", "markets",
+                             {"series_ticker": SERIES, "limit": 200})
+
+    def get_recently_finalized(self, since: datetime) -> list[dict]:
+        """
+        All finalized KXBTCD markets whose close_time is between `since` and now.
+        Used to collect settlement results for contracts that just expired.
+        """
+        all_m = self.paginate("/markets", "markets",
+                              {"series_ticker": SERIES, "limit": 200})
+        now = datetime.now(timezone.utc)
+        results = []
+        for m in all_m:
+            ct = _ts(m.get("close_time") or "")
+            if ct and since <= ct <= now:
+                status = m.get("status", "")
+                if status in ("finalized", "settled"):
+                    results.append(m)
+                elif ct < now - timedelta(minutes=SETTLE_BUFFER_MIN):
+                    # Past close_time even if status not yet updated
+                    results.append(m)
+        return results
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+def _ts(s) -> Optional[datetime]:
+    if not s: return None
+    try:    return datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    except: return None
+
+def _f(v) -> Optional[float]:
+    if v is None: return None
+    try:    return float(str(v).replace(",","").replace("$","").strip())
+    except: return None
+
+def _norm(v) -> Optional[float]:
+    """Dollar-denominated price → [0,1]."""
+    f = _f(v)
+    if f is None: return None
+    return f / 100.0 if f > 1.0 else f
+
+def _parse_floor(m: dict) -> Optional[float]:
+    for key in ("floor_strike", "strike_price"):
+        v = _f(m.get(key))
+        if v: return v
+    t = m.get("ticker","")
+    if "-T" in t:
+        try: return float(t.split("-T")[-1])
+        except: pass
+    return None
+
+def _parse_settle_price(m: dict) -> Optional[float]:
+    for key in ("expiration_value", "settlement_value", "result_value"):
+        v = _f(m.get(key))
+        if v and v > 1000: return v   # must look like BTC price
+    return None
+
+def _parse_result(m: dict) -> Optional[str]:
+    r = m.get("result")
+    if r in ("yes","no"): return r
+    if r is True:  return "yes"
+    if r is False: return "no"
+    return None
+
+
+# ── Database ──────────────────────────────────────────────────────────────────
+def init_db(db_path: Path) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS hourly_prices (
+            ticker          TEXT PRIMARY KEY,
+            open_time       TEXT NOT NULL,
+            close_time      TEXT NOT NULL,
+            floor_strike    REAL NOT NULL,
+            -- Opening snapshot
+            snapshot_time   TEXT,
+            open_yes_bid    REAL,
+            open_yes_ask    REAL,
+            open_yes_mid    REAL,
+            state           TEXT DEFAULT 'open',
+            -- Settlement (filled after close)
+            btc_settlement  REAL,
+            result          TEXT,
+            total_trades    INTEGER,
+            settled_at      TEXT
+        )
+    """)
+    conn.commit()
+    return conn
+
+
+def insert_snapshot(conn: sqlite3.Connection, ticker: str, open_time: str,
+                    close_time: str, floor_strike: float, snapshot_time: str,
+                    yes_bid: float, yes_ask: float, yes_mid: float):
+    """Insert a new opening snapshot. Ignored if ticker already exists."""
+    try:
+        conn.execute("""
+            INSERT OR IGNORE INTO hourly_prices
+                (ticker, open_time, close_time, floor_strike,
+                 snapshot_time, open_yes_bid, open_yes_ask, open_yes_mid, state)
+            VALUES (?,?,?,?,?,?,?,?,'open')
+        """, (ticker, open_time, close_time, floor_strike,
+              snapshot_time, yes_bid, yes_ask, yes_mid))
+        conn.commit()
+        return conn.execute(
+            "SELECT changes()").fetchone()[0] > 0
+    except Exception as e:
+        log.error("DB insert error for %s: %s", ticker, e)
+        return False
+
+
+def update_settlement(conn: sqlite3.Connection, ticker: str,
+                      btc_settlement: Optional[float], result: str,
+                      total_trades: int, settled_at: str):
+    conn.execute("""
+        UPDATE hourly_prices
+        SET btc_settlement=?, result=?, total_trades=?, settled_at=?, state='settled'
+        WHERE ticker=? AND state='open'
+    """, (btc_settlement, result, total_trades, settled_at, ticker))
+    conn.commit()
+
+
+def get_open_tickers(conn: sqlite3.Connection) -> set[str]:
+    rows = conn.execute(
+        "SELECT ticker FROM hourly_prices WHERE state='open'").fetchall()
+    return {r[0] for r in rows}
+
+
+# ── Core collection logic ─────────────────────────────────────────────────────
+
+# ── Strike ladder clipping ────────────────────────────────────────────────────
+def clip_ladder(candidates: list[dict], boundary_strikes: int = 1) -> list[dict]:
+    """
+    Given a list of market dicts (all same close_time, any order),
+    return only the liquid portion of the strike ladder:
+      - All strikes where mid is between 0.01 and 0.99
+      - Plus `boundary_strikes` strikes on each side into the 0.99/0.01 zone
+
+    This typically reduces 188 rows/hour → ~10-15 rows/hour.
+    """
+    # Sort ascending by floor_strike
+    sorted_m = sorted(candidates, key=lambda m: _parse_floor(m) or 0)
+
+    mids = []
+    for m in sorted_m:
+        bid = _norm(m.get("yes_bid_dollars")) or 0
+        ask = _norm(m.get("yes_ask_dollars")) or 1
+        mids.append((bid + ask) / 2)
+
+    n = len(mids)
+    if n == 0:
+        return []
+
+    # Find lowest index where mid >= 0.99 going upward (deep ITM at low strikes)
+    itm_clip = 0
+    itm_boundary_count = 0
+    for i in range(n):
+        if mids[i] >= 0.99:
+            itm_boundary_count += 1
+            if itm_boundary_count > boundary_strikes:
+                itm_clip = i - boundary_strikes + 1
+                break
+
+    # Find highest index where mid <= 0.01 going downward (deep OTM at high strikes)
+    otm_clip = n
+    otm_boundary_count = 0
+    for i in range(n - 1, -1, -1):
+        if mids[i] <= 0.01:
+            otm_boundary_count += 1
+            if otm_boundary_count > boundary_strikes:
+                otm_clip = i + boundary_strikes
+                break
+
+    clipped = sorted_m[itm_clip:otm_clip]
+    return clipped
+
+
+def collect_opening_snapshots(http: KalshiHTTP, conn: sqlite3.Connection) -> int:
+    """
+    Fetch all active KXBTCD markets and snapshot opening prices for any
+    whose open_time is within the last 60 minutes (one full contract lifetime).
+    Returns the number of new snapshots recorded.
+    """
+    now      = datetime.now(timezone.utc)
+    cutoff   = now - timedelta(minutes=OPEN_WINDOW_MIN)
+    markets  = http.get_active_markets()
+
+    # Always show window + sample open_times — essential for debugging
+    fetch_done    = datetime.now(timezone.utc)
+    kxbtcd_all    = [m for m in markets if m.get("ticker","").startswith("KXBTCD-")]
+    log.info("Pagination done in %.0fs — %d KXBTCD markets returned",
+             (fetch_done - now).total_seconds(), len(kxbtcd_all))
+    log.info("Window: open_time in [%s  →  %s]",
+             cutoff.strftime("%H:%M UTC"), now.strftime("%H:%M UTC"))
+    seen_open = sorted({m.get("open_time","")[:16] for m in kxbtcd_all if m.get("open_time")})
+    log.info("Sample open_times in pull (last 5 unique): %s", seen_open[-5:])
+
+    recorded  = 0
+    in_window = 0
+
+    # Group by close_time so we clip each hour's ladder as a unit
+    from collections import defaultdict
+    by_close = defaultdict(list)
+    for m in kxbtcd_all:
+        open_dt  = _ts(m.get("open_time") or "")
+        close_dt = _ts(m.get("close_time") or "")
+        if open_dt is None or close_dt is None: continue
+        if open_dt < cutoff or open_dt > now: continue
+        bid = _norm(m.get("yes_bid_dollars"))
+        ask = _norm(m.get("yes_ask_dollars"))
+        if bid is None or ask is None: continue
+        if bid == 0.0 and ask == 0.0: continue
+        if _parse_floor(m) is None: continue
+        in_window += 1
+        by_close[m.get("close_time","")].append(m)
+
+    for close_time_str, group in by_close.items():
+        liquid = clip_ladder(group, boundary_strikes=2)
+        log.debug("  %s: %d raw → %d after clip", close_time_str[:16], len(group), len(liquid))
+
+        for m in liquid:
+            ticker    = m.get("ticker","")
+            bid       = _norm(m.get("yes_bid_dollars")) or 0.0
+            ask       = _norm(m.get("yes_ask_dollars")) or 1.0
+            floor_val = _parse_floor(m)
+            mid       = round((bid + ask) / 2, 4)
+
+            new = insert_snapshot(
+                conn,
+                ticker        = ticker,
+                open_time     = m.get("open_time",""),
+                close_time    = m.get("close_time",""),
+                floor_strike  = floor_val,
+                snapshot_time = now.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                yes_bid       = round(bid, 4),
+                yes_ask       = round(ask, 4),
+                yes_mid       = mid,
+            )
+            if new:
+                recorded += 1
+                log.debug("  SNAPSHOT  %-50s  bid=%.4f ask=%.4f mid=%.4f",
+                          ticker, bid, ask, mid)
+
+    if recorded:
+        log.info("Opening snapshots recorded: %d", recorded)
+    elif in_window == 0:
+        log.info("Opening snapshot pass — no contracts in 60-min window (pagination took %.0fs)", (datetime.now(timezone.utc)-now).total_seconds())
+    else:
+        log.info("Opening snapshot pass — %d contracts in window, all skipped (bid/ask not yet formed)", in_window)
+    return recorded
+
+
+def collect_settlements(http: KalshiHTTP, conn: sqlite3.Connection) -> int:
+    """
+    Find open rows whose close_time has passed and update them with
+    settlement result from Kalshi.
+    Returns the number of rows updated.
+    """
+    now          = datetime.now(timezone.utc)
+    open_tickers = get_open_tickers(conn)
+    if not open_tickers:
+        return 0
+
+    # Look back far enough to catch anything we might have missed
+    since = now - timedelta(hours=2)
+    finalized = http.get_recently_finalized(since)
+
+    updated = 0
+    for m in finalized:
+        ticker = m.get("ticker","")
+        if ticker not in open_tickers: continue
+
+        btc_settle  = _parse_settle_price(m)
+        result      = _parse_result(m)
+        total_trades = int(_f(m.get("volume_fp") or 0) or 0)
+
+        if result is None: continue
+
+        update_settlement(
+            conn,
+            ticker        = ticker,
+            btc_settlement = btc_settle,
+            result        = result,
+            total_trades  = total_trades,
+            settled_at    = now.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        )
+        updated += 1
+        log.debug("  SETTLED   %-50s  result=%s  btc=%.2f",
+                  ticker, result, btc_settle or 0)
+
+    if updated:
+        log.info("Settlement updates recorded: %d", updated)
+    return updated
+
+
+def run_once(http: KalshiHTTP, conn: sqlite3.Connection):
+    """Single collection pass: snapshots + settlements."""
+    log.info("── Collection pass at %s ──",
+             datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"))
+    snap = collect_opening_snapshots(http, conn)
+    sett = collect_settlements(http, conn)
+    log.info("Pass complete: %d snapshots, %d settlements", snap, sett)
+
+
+def run_daemon(http: KalshiHTTP, conn: sqlite3.Connection):
+    """
+    Run forever, collecting on each hour boundary + 2 minutes.
+    Sleeps until the next HH:02 UTC, then collects.
+    """
+    log.info("Daemon started. Collecting every hour at HH:02 UTC. Ctrl-C to stop.")
+
+    # Always run immediately on start to catch any open contracts now
+    run_once(http, conn)
+
+    while True:
+        now  = datetime.now(timezone.utc)
+        # Next trigger: top of the next hour + 2 minutes
+        next_hour = now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+        next_run  = next_hour + timedelta(minutes=10)
+        wait_sec  = (next_run - now).total_seconds()
+
+        log.info("Next collection at %s  (%.0f min from now)",
+                 next_run.strftime("%H:%M UTC"), wait_sec / 60)
+        time.sleep(max(wait_sec, 1))
+
+        run_once(http, conn)
+
+
+# ── Export ────────────────────────────────────────────────────────────────────
+def export_csv(conn: sqlite3.Connection, out_path: str,
+               min_volume: int = 0) -> pd.DataFrame:
+    """
+    Export all settled rows as a CSV matching kalshi_kxbtcd_backtest.csv schema.
+    open_yes_mid is used as the entry price — real Kalshi quote, no look-ahead bias.
+    """
+    query = """
+        SELECT
+            date(close_time)     AS date,
+            close_time           AS close_time_utc,
+            open_time            AS open_time_utc,
+            ticker,
+            floor_strike,
+            btc_settlement,
+            result,
+            open_yes_mid         AS entry_yes_price,
+            round(1-open_yes_mid, 4) AS entry_no_price,
+            snapshot_time        AS entry_time_utc,
+            COALESCE(total_trades, 0) AS total_trades
+        FROM hourly_prices
+        WHERE state = 'settled'
+          AND open_yes_mid IS NOT NULL
+          AND total_trades >= ?
+        ORDER BY close_time, floor_strike
+    """
+    df = pd.read_sql_query(query, conn, params=(min_volume,))
+
+    if df.empty:
+        log.warning("No settled rows to export yet.")
+        return df
+
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(out_path, index=False)
+
+    log.info("─" * 60)
+    log.info("Exported %d rows → %s", len(df), out_path)
+    log.info("  Date range:       %s → %s", df["date"].min(), df["date"].max())
+    log.info("  Settlement slots: %d", df["close_time_utc"].nunique())
+    log.info("  YES rate:         %.1f%%", (df["result"]=="yes").mean()*100)
+    log.info("  Entry price:      min=%.4f  median=%.4f  max=%.4f",
+             df["entry_yes_price"].min(),
+             df["entry_yes_price"].median(),
+             df["entry_yes_price"].max())
+    log.info("─" * 60)
+    return df
+
+
+def show_status(conn: sqlite3.Connection):
+    total    = conn.execute("SELECT COUNT(*) FROM hourly_prices").fetchone()[0]
+    settled  = conn.execute("SELECT COUNT(*) FROM hourly_prices WHERE state='settled'").fetchone()[0]
+    open_ct  = conn.execute("SELECT COUNT(*) FROM hourly_prices WHERE state='open'").fetchone()[0]
+    slots    = conn.execute(
+        "SELECT COUNT(DISTINCT close_time) FROM hourly_prices WHERE state='settled'").fetchone()[0]
+    earliest = conn.execute(
+        "SELECT MIN(open_time) FROM hourly_prices WHERE state='settled'").fetchone()[0]
+    latest   = conn.execute(
+        "SELECT MAX(close_time) FROM hourly_prices WHERE state='settled'").fetchone()[0]
+
+    print(f"\n{'─'*50}")
+    print(f"  Database: {DB_PATH}")
+    print(f"  Total rows:        {total}")
+    print(f"  Settled:           {settled}  ({slots} unique slots)")
+    print(f"  Awaiting settle:   {open_ct}")
+    if earliest:
+        print(f"  Date range:        {earliest[:16]} → {(latest or '')[:16]} UTC")
+    print(f"{'─'*50}\n")
+
+
+# ── CLI ───────────────────────────────────────────────────────────────────────
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--once",       action="store_true",
+                    help="Run one collection pass and exit")
+    ap.add_argument("--export",     action="store_true",
+                    help="Export settled rows to CSV and exit")
+    ap.add_argument("--out",        default="data/kalshi_kxbtcd_hourly_backtest.csv")
+    ap.add_argument("--min-volume", type=int, default=0,
+                    help="Min total_trades to include in export (default: 0 = all)")
+    ap.add_argument("--status",     action="store_true",
+                    help="Show DB stats and exit")
+    ap.add_argument("--db",         default=str(DB_PATH),
+                    help=f"SQLite path (default: {DB_PATH})")
+    args = ap.parse_args()
+
+    db_path = Path(args.db)
+    conn    = init_db(db_path)
+
+    if args.status:
+        show_status(conn)
+        return
+
+    if args.export:
+        export_csv(conn, args.out, args.min_volume)
+        return
+
+    http = KalshiHTTP()
+
+    if args.once:
+        run_once(http, conn)
+    else:
+        run_daemon(http, conn)
+
+
+if __name__ == "__main__":
+    main()
